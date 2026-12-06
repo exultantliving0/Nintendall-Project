@@ -80,8 +80,9 @@ Covers are drawn at exactly the size they're shown at, so they stay sharp at
 every cover size (Ctrl + / Ctrl -).
 
 When a game has no picture there yet, Nintendall downloads its **USA** cover
-from the [libretro thumbnail library](https://thumbnails.libretro.com) and
-saves it in that folder. A picture that's already there is never replaced.
+from the [libretro thumbnail library](https://thumbnails.libretro.com) (or
+its [copy on GitHub](https://github.com/libretro-thumbnails) when that server
+doesn't have it) and saves it in that folder. A picture that's already there is never replaced.
 Covers are found by matching the game's name (its file name, or the name inside
 GameCube / Wii discs and Wii U games) to the library's list of game names:
 

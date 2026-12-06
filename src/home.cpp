@@ -144,7 +144,7 @@ void Home::selectConsole(int index) {
     const int n = int(homeConsoles().size());
     console_ = (index % n + n) % n;
     panel_.close();
-    covers_.clear();
+    covers_.switchConsole();  // covers already loaded stay (coming back is instant)
     covers_.setFolder(coversRoot_ / fs::u8path(homeConsoles()[size_t(console_)].folder));
     lines_.clear();
     scroll_ = 0;
@@ -367,7 +367,12 @@ void Home::draw(Video& v, Text& t, const SDL_Rect& area, int mx, int my) {
     const int hover = pressed_ >= 0 || inside(L.grid, mx, my) ? cardAt(L, mx, my) : -1;
     for (int i = 0; i < int(games_.size()); ++i) {
         const SDL_Rect card = cardRect(L, i);
-        if (card.y + card.h < L.grid.y || card.y > L.grid.y + L.grid.h) continue;
+        if (card.y + card.h < L.grid.y || card.y > L.grid.y + L.grid.h) {
+            // A screen above or below: loaded ahead, so scrolling shows covers right away.
+            if (card.y + card.h >= L.grid.y - L.grid.h && card.y <= L.grid.y + 2 * L.grid.h)
+                covers_.prefetch(games_[size_t(i)]);
+            continue;
+        }
         const LibraryGame& g = games_[size_t(i)];
         const bool hot = i == hover || (showSelected_ && i == selected_);
 

@@ -105,40 +105,70 @@ bool isImage(const std::vector<uint8_t>& b) {
 // Pictures
 
 // Shrinks an RGBA picture to dw x dh, averaging every source pixel each one covers (sharp, no
-// shimmer). Colors are weighted by alpha so see-through edges don't go dark.
+// shimmer). Colors are weighted by alpha so see-through edges don't go dark. Both passes go along
+// the rows (fast on big pictures).
 std::vector<uint8_t> resizeArea(const uint8_t* src, int w, int h, int dw, int dh) {
-    // Horizontal pass into floats (premultiplied), then vertical.
-    std::vector<float> mid(size_t(dw) * h * 4, 0.0f);
-    const double sx = double(w) / dw, sy = double(h) / dh;
-    for (int x = 0; x < dw; ++x) {
-        const double x0 = x * sx, x1 = x0 + sx;
-        for (int ix = int(x0); ix < w && ix < x1; ++ix) {
-            const float wt = float((std::min(x1, double(ix + 1)) - std::max(x0, double(ix))) / sx);
-            for (int y = 0; y < h; ++y) {
-                const uint8_t* p = src + (size_t(y) * w + size_t(ix)) * 4;
-                float* m = &mid[(size_t(y) * dw + size_t(x)) * 4];
-                const float a = p[3] / 255.0f;
-                m[0] += wt * p[0] * a;
-                m[1] += wt * p[1] * a;
-                m[2] += wt * p[2] * a;
-                m[3] += wt * p[3];
+    // Which source pixels each output pixel covers along one side, and how much of each.
+    struct Span {
+        int first = 0;
+        std::vector<float> weights;
+    };
+    auto spans = [](int n, int dn) {
+        std::vector<Span> out(static_cast<size_t>(dn));
+        const double step = double(n) / dn;
+        for (int i = 0; i < dn; ++i) {
+            const double a = i * step, b = a + step;
+            out[size_t(i)].first = int(a);
+            for (int j = int(a); j < n && j < b; ++j)
+                out[size_t(i)].weights.push_back(float((std::min(b, double(j + 1)) - std::max(a, double(j))) / step));
+        }
+        return out;
+    };
+    const std::vector<Span> xs = spans(w, dw), ys = spans(h, dh);
+
+    // Horizontal pass into floats (premultiplied by alpha).
+    std::vector<float> mid(size_t(dw) * h * 4);
+    std::vector<float> row(size_t(w) * 4);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* p = src + size_t(y) * w * 4;
+        for (int x = 0; x < w; ++x, p += 4) {
+            const float a = p[3] / 255.0f;
+            float* r = &row[size_t(x) * 4];
+            r[0] = p[0] * a;
+            r[1] = p[1] * a;
+            r[2] = p[2] * a;
+            r[3] = p[3];
+        }
+        float* m = &mid[size_t(y) * dw * 4];
+        for (int x = 0; x < dw; ++x, m += 4) {
+            const Span& sp = xs[size_t(x)];
+            const float* r = &row[size_t(sp.first) * 4];
+            for (const float wt : sp.weights) {
+                m[0] += wt * r[0];
+                m[1] += wt * r[1];
+                m[2] += wt * r[2];
+                m[3] += wt * r[3];
+                r += 4;
             }
         }
     }
+    // Vertical pass, one output row at a time.
     std::vector<uint8_t> out(size_t(dw) * dh * 4);
+    std::vector<float> acc(size_t(dw) * 4);
     for (int y = 0; y < dh; ++y) {
-        const double y0 = y * sy, y1 = y0 + sy;
-        for (int x = 0; x < dw; ++x) {
-            float acc[4] = {0, 0, 0, 0};
-            for (int iy = int(y0); iy < h && iy < y1; ++iy) {
-                const float wt = float((std::min(y1, double(iy + 1)) - std::max(y0, double(iy))) / sy);
-                const float* m = &mid[(size_t(iy) * dw + size_t(x)) * 4];
-                for (int c = 0; c < 4; ++c) acc[c] += wt * m[c];
-            }
-            uint8_t* o = &out[(size_t(y) * dw + size_t(x)) * 4];
-            const float a = acc[3] / 255.0f;
-            for (int c = 0; c < 3; ++c) o[c] = uint8_t(std::clamp(a > 0 ? acc[c] / a : 0.0f, 0.0f, 255.0f) + 0.5f);
-            o[3] = uint8_t(std::clamp(acc[3], 0.0f, 255.0f) + 0.5f);
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        const Span& sp = ys[size_t(y)];
+        for (size_t k = 0; k < sp.weights.size(); ++k) {
+            const float wt = sp.weights[k];
+            const float* m = &mid[size_t(sp.first + int(k)) * dw * 4];
+            for (size_t i = 0; i < acc.size(); ++i) acc[i] += wt * m[i];
+        }
+        uint8_t* o = &out[size_t(y) * dw * 4];
+        for (int x = 0; x < dw; ++x, o += 4) {
+            const float* c = &acc[size_t(x) * 4];
+            const float a = c[3] / 255.0f;
+            for (int k = 0; k < 3; ++k) o[k] = uint8_t(std::clamp(a > 0 ? c[k] / a : 0.0f, 0.0f, 255.0f) + 0.5f);
+            o[3] = uint8_t(std::clamp(c[3], 0.0f, 255.0f) + 0.5f);
         }
     }
     return out;
@@ -261,6 +291,95 @@ std::vector<std::string> parseListing(const std::vector<uint8_t>& html) {
             for (size_t p; (p = name.find("&amp;")) != std::string::npos;) name.replace(p, 5, "&");
             names.push_back(name);
         }
+    }
+    return names;
+}
+
+// libretro's thumbnails are also on GitHub, one repository per console, named like the console with
+// "_" for spaces: github.com/libretro-thumbnails/Nintendo_-_Nintendo_64. Used when the server
+// doesn't have a list or a cover (it was empty for a while in December 2026).
+std::string githubRepo(const char* sys) {
+    std::string r = sys;
+    std::replace(r.begin(), r.end(), ' ', '_');
+    return r;
+}
+
+std::string githubBoxarts(const char* sys) {
+    return "https://raw.githubusercontent.com/libretro-thumbnails/" + githubRepo(sys) + "/master/Named_Boxarts/";
+}
+
+// GitHub's list of the files in the repository's Named_Boxarts folder (one request, JSON).
+std::string githubListUrl(const char* sys) {
+    return "https://api.github.com/repos/libretro-thumbnails/" + githubRepo(sys) + "/git/trees/master:Named_Boxarts";
+}
+
+void appendUtf8(std::string& out, unsigned cp) {
+    if (cp < 0x80) {
+        out += char(cp);
+    } else if (cp < 0x800) {
+        out += char(0xC0 | (cp >> 6));
+        out += char(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += char(0xE0 | (cp >> 12));
+        out += char(0x80 | ((cp >> 6) & 0x3F));
+        out += char(0x80 | (cp & 0x3F));
+    } else {
+        out += char(0xF0 | (cp >> 18));
+        out += char(0x80 | ((cp >> 12) & 0x3F));
+        out += char(0x80 | ((cp >> 6) & 0x3F));
+        out += char(0x80 | (cp & 0x3F));
+    }
+}
+
+// Names (without .png) in GitHub's list of files: every "path": "....png".
+std::vector<std::string> parseGitTree(const std::vector<uint8_t>& json) {
+    std::vector<std::string> names;
+    const std::string text(json.begin(), json.end());
+    auto hex4 = [&](size_t at, unsigned& v) {
+        if (at + 4 > text.size()) return false;
+        v = 0;
+        for (size_t k = at; k < at + 4; ++k) {
+            const char c = text[k];
+            if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+            v = v * 16 + unsigned(std::isdigit(static_cast<unsigned char>(c)) ? c - '0' : std::tolower(c) - 'a' + 10);
+        }
+        return true;
+    };
+    size_t at = 0;
+    while ((at = text.find("\"path\"", at)) != std::string::npos) {
+        at += 6;
+        while (at < text.size() && (text[at] == ' ' || text[at] == ':')) ++at;
+        if (at >= text.size() || text[at] != '"') continue;
+        std::string name;
+        bool ok = false;
+        for (++at; at < text.size(); ++at) {
+            const char c = text[at];
+            if (c == '"') {
+                ok = true;
+                break;
+            }
+            if (c != '\\') {
+                name += c;
+                continue;
+            }
+            if (++at >= text.size()) break;
+            const char e = text[at];
+            unsigned cp = 0;
+            if (e == 'u' && hex4(at + 1, cp)) {
+                at += 4;
+                unsigned lo = 0;
+                if (cp >= 0xD800 && cp < 0xDC00 && at + 2 < text.size() && text[at + 1] == '\\' && text[at + 2] == 'u' &&
+                    hex4(at + 3, lo)) {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    at += 6;
+                }
+                appendUtf8(name, cp);
+            } else {
+                name += e == 'n' ? '\n' : e == 't' ? '\t' : e;  // \" \\ \/ as they are
+            }
+        }
+        if (ok && name.size() > 4 && name.compare(name.size() - 4, 4, ".png") == 0 && name.find('/') == std::string::npos)
+            names.push_back(name.substr(0, name.size() - 4));
     }
     return names;
 }
@@ -430,8 +549,9 @@ static fs::path coverSourceFile(const fs::path& cacheDir, System system, const s
 
 struct Covers::Shared {
     std::mutex mutex;
-    std::condition_variable wake;
-    std::deque<Request> queue;  // newest last: what's on screen now is fetched first
+    std::condition_variable wake, wakeDownloads;
+    std::deque<Request> queue;      // newest last: what's on screen now is read first
+    std::deque<Request> downloads;  // covers that aren't in the folder yet (one thread downloads)
     std::vector<Image> done;
     unsigned generation = 0;
     bool stop = false;
@@ -443,9 +563,11 @@ struct Covers::Shared {
     std::atomic<int> boxW{0}, boxH{0};  // the size covers are shown at (set by the home screen)
     std::chrono::steady_clock::time_point offlineUntil;  // no internet: wait a minute before trying again
 
+    bool githubFirst = false;  // the libretro server lacked what GitHub had: GitHub first from now on
+
     bool offline() const { return std::chrono::steady_clock::now() < offlineUntil; }
-    void run();
-    Image load(const Request& r);
+    void run(bool downloader);
+    Image load(const Request& r);  // only on the download thread (it may download)
     std::vector<uint8_t> download(const Request& r, bool& reached);
     std::string downloadedFrom;  // the web address of the cover download() returned
     const Index& index(System s);
@@ -458,19 +580,43 @@ struct Covers::Shared {
     }
 };
 
-void Covers::Shared::run() {
+// Makes the picture's pixels, at the size the covers are shown at.
+static void decode(Image& img, const std::vector<uint8_t>& bytes, int bw, int bh);
+
+// Readers (a few threads) read covers already in the folder and pass the others to the download
+// thread, so covers on screen don't wait behind downloads.
+void Covers::Shared::run(bool downloader) {
+    std::deque<Request>& from = downloader ? downloads : queue;
+    std::condition_variable& signal = downloader ? wakeDownloads : wake;
     for (;;) {
         Request r;
         unsigned gen;
         {
             std::unique_lock<std::mutex> lock(mutex);
-            wake.wait(lock, [&] { return stop || !queue.empty(); });
+            signal.wait(lock, [&] { return stop || !from.empty(); });
             if (stop) return;
-            r = std::move(queue.back());
-            queue.pop_back();
+            r = std::move(from.back());
+            from.pop_back();
             gen = generation;
         }
-        Image img = load(r);
+        Image img;
+        if (downloader) {
+            img = load(r);
+        } else {
+            const fs::path have = findCoverFile(r.folder, r.fileName);
+            std::vector<uint8_t> bytes;
+            if (have.empty()) {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (stop) return;
+                if (gen == generation) {
+                    downloads.push_back(std::move(r));
+                    wakeDownloads.notify_one();
+                }
+                continue;
+            }
+            if (readFile(have, bytes)) img.file = have;
+            decode(img, bytes, boxW, boxH);
+        }
         img.key = r.key;
         img.generation = gen;
         std::lock_guard<std::mutex> lock(mutex);
@@ -496,6 +642,11 @@ const Index& Covers::Shared::index(System s) {
         reached = false;
         if (get("https://thumbnails.libretro.com/" + urlEncode(sys) + "/Named_Boxarts/", body, reached) == 200) {
             names = parseListing(body);
+        }
+        if (names.empty()) {  // the server didn't list them: GitHub's copy
+            body.clear();
+            if (get(githubListUrl(sys), body, reached) == 200) names = parseGitTree(body);
+            if (!names.empty()) githubFirst = true;
         }
         if (!names.empty()) {
             std::string text;
@@ -531,13 +682,37 @@ std::vector<uint8_t> Covers::Shared::download(const Request& r, bool& reached) {
         reached = true;  // no USA cover in the list
         return {};
     }
-    const std::string url = "https://thumbnails.libretro.com/" + urlEncode(sys) + "/Named_Boxarts/" + urlEncode(name) + ".png";
-    const int status = get(url, body, reached);
-    if (status == 200 && isImage(body)) {
+    // libretro's server, or its copy on GitHub. A file there can be a link to another one (the
+    // same box for two names): GitHub then gives the other file's name.
+    auto fetch = [&](bool github, std::string& url) {
+        body.clear();
+        url = github ? githubBoxarts(sys) + urlEncode(name) + ".png"
+                     : "https://thumbnails.libretro.com/" + urlEncode(sys) + "/Named_Boxarts/" + urlEncode(name) + ".png";
+        int status = get(url, body, reached);
+        if (github && status == 200 && !isImage(body) && !body.empty() && body.size() < 300) {
+            std::string target(body.begin(), body.end());
+            while (!target.empty() && std::isspace(static_cast<unsigned char>(target.back()))) target.pop_back();
+            if (const size_t slash = target.rfind('/'); slash != std::string::npos) target.erase(0, slash + 1);
+            body.clear();
+            url = githubBoxarts(sys) + urlEncode(target);
+            status = get(url, body, reached);
+        }
+        return status == 200 && isImage(body) ? 200 : status == 200 ? -1 : status;
+    };
+    std::string url;
+    const int first = fetch(githubFirst, url);
+    if (first == 200) {
         downloadedFrom = url;
         return body;
     }
-    if (status != 404) reached = false;  // offline, or the server had a problem: tried again later
+    const int second = fetch(!githubFirst, url);
+    if (second == 200) {
+        if (!githubFirst && first == 404) githubFirst = true;
+        downloadedFrom = url;
+        return body;
+    }
+    // Neither has it: there's no cover. Anything else (offline, server trouble): tried again later.
+    if (first != 404 || second != 404) reached = false;
     return {};
 }
 
@@ -553,8 +728,9 @@ Image Covers::Shared::load(const Request& r) {
     } else {
         // No picture yet: download the USA cover in the best quality there is (unless it was
         // looked for in the last week and doesn't exist), and save it in the Box Covers and Manuals folder.
-        // ("usa2": notes from older versions don't count, their matching missed "(World)" covers.)
-        const fs::path none = cacheDir / systemInfo(r.system).key / ("usa2 - " + safeFileName(r.fileName) + ".none");
+        // ("usa3": notes from older versions don't count: their matching missed "(World)" covers,
+        // and they took the libretro server's word, which lacked every cover for a while.)
+        const fs::path none = cacheDir / systemInfo(r.system).key / ("usa3 - " + safeFileName(r.fileName) + ".none");
         if (fs::exists(none, ec) && !olderThan(none, kRetryMissing)) return img;
         bool reached = false;
         bytes = download(r, reached);
@@ -579,14 +755,17 @@ Image Covers::Shared::load(const Request& r) {
             }
         }
     }
-    if (bytes.empty()) return img;
+    decode(img, bytes, boxW, boxH);
+    return img;
+}
 
+static void decode(Image& img, const std::vector<uint8_t>& bytes, int bw, int bh) {
+    if (bytes.empty()) return;
     int w = 0, h = 0, n = 0;
     stbi_uc* px = stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &n, 4);
-    if (!px) return img;
+    if (!px) return;
     // Made exactly the size of the box it's shown in: every cover of a console is the same size
     // (sharp, and hundreds of covers fit in memory). Covers a little narrower or wider are stretched.
-    const int bw = boxW, bh = boxH;
     if (bw > 0 && bh > 0 && (w > bw || h > bh)) {
         img.w = bw;
         img.h = bh;
@@ -597,7 +776,6 @@ Image Covers::Shared::load(const Request& r) {
         img.h = h;
     }
     stbi_image_free(px);
-    return img;
 }
 
 // ============================================================================
@@ -680,10 +858,15 @@ std::string addCustomCover(const fs::path& dir, const std::string& fileName, con
     return "";
 }
 
+// Loaded covers kept in memory (as textures), for every console seen: about 1,500 covers at the
+// normal size. Past that, the ones drawn longest ago are let go.
+constexpr size_t kMemoryLimit = size_t(192) << 20;
+
 void Covers::reload(const LibraryGame& game) {
     const auto it = textures_.find(game.path.u8string());
     if (it == textures_.end()) return;
     if (it->second.tex) SDL_DestroyTexture(it->second.tex);
+    bytes_ -= it->second.bytes;
     textures_.erase(it);
 }
 
@@ -692,51 +875,116 @@ Covers::~Covers() {
     std::lock_guard<std::mutex> lock(shared_->mutex);
     shared_->stop = true;
     shared_->wake.notify_all();
+    shared_->wakeDownloads.notify_all();
 }
 
 void Covers::start(const fs::path& cacheDir) {
     if (shared_) return;
     shared_ = std::make_shared<Shared>();
     shared_->cacheDir = cacheDir;
-    // The thread keeps its own reference: quitting during a download is safe.
-    std::thread([s = shared_] { s->run(); }).detach();
+    // The threads keep their own reference: quitting during a download is safe.
+    const unsigned cores = std::thread::hardware_concurrency();
+    const unsigned readers = std::clamp(cores > 1 ? cores - 1 : 2u, 2u, 4u);
+    for (unsigned i = 0; i < readers; ++i) std::thread([s = shared_] { s->run(false); }).detach();
+    std::thread([s = shared_] { s->run(true); }).detach();
 }
 
 void Covers::setDisplaySize(int w, int h) {
     if (!shared_ || (std::abs(w - shared_->boxW) <= 1 && std::abs(h - shared_->boxH) <= 1)) return;
     shared_->boxW = w;
     shared_->boxH = h;
-    clear();
+    // Covers on screen are made again at the new size; meanwhile the old ones are shown stretched.
+    restart();
+    for (auto& [key, e] : textures_)
+        if (e.tex) e.stale = true;
+}
+
+void Covers::request(const LibraryGame& g, bool soon) {
+    if (!shared_) return;
+    std::lock_guard<std::mutex> lock(shared_->mutex);
+    Request r{g.path.u8string(), g.system, g.fileName, g.title, folder_};
+    if (soon) shared_->queue.push_front(std::move(r));  // after the covers on screen
+    else shared_->queue.push_back(std::move(r));
+    shared_->wake.notify_one();
 }
 
 SDL_Texture* Covers::get(const LibraryGame& g) {
     const std::string key = g.path.u8string();
+    const Uint32 now = SDL_GetTicks();
     const auto it = textures_.find(key);
     if (it != textures_.end()) {
-        const Entry& e = it->second;
-        if (e.loading || e.tex || e.retryAt == 0 || SDL_TICKS_PASSED(SDL_GetTicks(), e.retryAt) == SDL_FALSE)
-            return e.tex;
+        Entry& e = it->second;
+        e.lastUsed = now;
+        if (e.stale && !e.loading) {
+            e.loading = true;
+            request(g, false);
+        }
+        if (e.loading || e.tex || e.retryAt == 0 || SDL_TICKS_PASSED(now, e.retryAt) == SDL_FALSE) return e.tex;
         textures_.erase(it);  // look for it again
     }
-    textures_[key] = Entry{};
-    if (shared_) {
-        std::lock_guard<std::mutex> lock(shared_->mutex);
-        shared_->queue.push_back({key, g.system, g.fileName, g.title, folder_});
-        shared_->wake.notify_one();
-    }
+    textures_[key].lastUsed = now;
+    request(g, false);
     return nullptr;
 }
 
+void Covers::prefetch(const LibraryGame& g) {
+    const std::string key = g.path.u8string();
+    const Uint32 now = SDL_GetTicks();
+    const auto it = textures_.find(key);
+    if (it != textures_.end()) {
+        Entry& e = it->second;
+        e.lastUsed = now;  // about to be on screen: kept
+        if (e.stale && !e.loading) {
+            e.loading = true;
+            request(g, true);
+        }
+        return;
+    }
+    textures_[key].lastUsed = now;
+    request(g, true);
+}
+
 void Covers::recheck(const std::vector<LibraryGame>& games) {
+    // The folder's pictures, read once (not three looks per game): the name each game's picture
+    // would have, as findCoverFile gives it, and its time. Windows' file names ignore case.
+    auto fold = [](std::string s) {
+#ifdef _WIN32
+        for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+#endif
+        return s;
+    };
+    struct Found {
+        int ext = 0;  // in kCoverExts: the first one wins, like findCoverFile
+        fs::file_time_type time{};
+    };
+    std::unordered_map<std::string, Found> have;
+    std::error_code ec;
+    if (!fs::is_directory(folder_, ec)) return;
+    for (fs::directory_iterator it(folder_, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code e2;
+        if (!it->is_regular_file(e2)) continue;
+        const fs::path& p = it->path();
+        const std::string ext = fold(p.extension().u8string());
+        const auto known = std::find_if(std::begin(kCoverExts), std::end(kCoverExts), [&](const char* x) { return ext == x; });
+        if (known == std::end(kCoverExts)) continue;
+        const int rank = int(known - std::begin(kCoverExts));
+        const std::string key = fold(p.stem().u8string());
+        const auto old = have.find(key);
+        if (old != have.end() && old->second.ext <= rank) continue;
+        have[key] = {rank, it->last_write_time(e2)};
+    }
+    if (ec) return;  // couldn't read the folder: look next time
+
     for (const LibraryGame& g : games) {
         const auto it = textures_.find(g.path.u8string());
         if (it == textures_.end() || it->second.loading) continue;
-        const fs::path now = findCoverFile(folder_, g.fileName);
-        std::error_code ec;
-        const auto time = now.empty() ? fs::file_time_type{} : fs::last_write_time(now, ec);
+        const auto f = have.find(fold(g.fileName));
+        const fs::path now = f == have.end() ? fs::path() : folder_ / fs::u8path(g.fileName + kCoverExts[f->second.ext]);
+        const auto time = f == have.end() ? fs::file_time_type{} : f->second.time;
         if (now.u8string() == it->second.file && time == it->second.time) continue;
         // Added, replaced or deleted: load it again.
         if (it->second.tex) SDL_DestroyTexture(it->second.tex);
+        bytes_ -= it->second.bytes;
         textures_.erase(it);
     }
 }
@@ -756,29 +1004,74 @@ void Covers::update(SDL_Renderer* renderer) {
         if (it == textures_.end() || !it->second.loading) continue;
         Entry& e = it->second;
         e.loading = false;
+        e.stale = false;
         if (img.retry) e.retryAt = SDL_GetTicks() + 3 * 60 * 1000;  // offline or server trouble: in 3 minutes
         e.file = img.file.u8string();
         std::error_code ec;
-        if (!img.file.empty()) e.time = fs::last_write_time(img.file, ec);
-        if (img.rgba.empty()) continue;
-        SDL_Texture* t = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, img.w, img.h);
-        if (!t) continue;
-        SDL_UpdateTexture(t, nullptr, img.rgba.data(), img.w * 4);
-        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+        e.time = img.file.empty() ? fs::file_time_type{} : fs::last_write_time(img.file, ec);
+        SDL_Texture* t = nullptr;
+        if (!img.rgba.empty()) {
+            t = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, img.w, img.h);
+            if (t) {
+                SDL_UpdateTexture(t, nullptr, img.rgba.data(), img.w * 4);
+                SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+                SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+            }
+        }
+        if (e.tex) SDL_DestroyTexture(e.tex);  // the old size's
+        bytes_ -= e.bytes;
         e.tex = t;
+        e.bytes = t ? size_t(img.w) * size_t(img.h) * 4 : 0;
+        bytes_ += e.bytes;
+    }
+    trim();
+}
+
+void Covers::trim() {
+    if (bytes_ <= kMemoryLimit) return;
+    // The covers not drawn in the last couple of seconds, oldest first.
+    const Uint32 now = SDL_GetTicks();
+    std::vector<std::pair<Uint32, std::string>> old;
+    for (const auto& [key, e] : textures_)
+        if (e.tex && now - e.lastUsed > 2000) old.emplace_back(e.lastUsed, key);
+    std::sort(old.begin(), old.end());
+    for (const auto& [used, key] : old) {
+        if (bytes_ <= kMemoryLimit * 3 / 4) break;  // some room, so this doesn't run every frame
+        const auto it = textures_.find(key);
+        SDL_DestroyTexture(it->second.tex);
+        bytes_ -= it->second.bytes;
+        textures_.erase(it);
     }
 }
+
+void Covers::restart() {
+    if (shared_) {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        shared_->queue.clear();
+        shared_->downloads.clear();
+        shared_->done.clear();
+        ++shared_->generation;
+    }
+    // Covers that were on their way: asked for again when they're needed.
+    for (auto it = textures_.begin(); it != textures_.end();) {
+        Entry& e = it->second;
+        if (e.loading && !e.tex) {
+            it = textures_.erase(it);
+            continue;
+        }
+        e.loading = false;
+        ++it;
+    }
+}
+
+void Covers::switchConsole() { restart(); }
 
 void Covers::clear() {
     for (auto& [key, e] : textures_)
         if (e.tex) SDL_DestroyTexture(e.tex);
     textures_.clear();
-    if (!shared_) return;
-    std::lock_guard<std::mutex> lock(shared_->mutex);
-    shared_->queue.clear();
-    shared_->done.clear();
-    ++shared_->generation;
+    bytes_ = 0;
+    restart();
 }
 
 std::string coverUrl(const fs::path& cacheDir, System system, const std::string& fileName, const std::string& title) {

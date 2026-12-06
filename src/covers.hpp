@@ -14,8 +14,11 @@
 // "Box Covers and Manuals/NES/Super Mario Bros. (World).png".
 // A picture already there is used as it is, so players can add or replace covers with their own
 // (.png or .jpg). Missing ones are downloaded in the background and saved there, from the libretro
-// thumbnail library (thumbnails.libretro.com): the USA release's cover, found by matching the
-// game's name against the library's list of names. Games with no USA cover there get none.
+// thumbnail library (thumbnails.libretro.com, or its copy on GitHub when that server doesn't have
+// it): the USA release's cover, found by matching the game's name against the library's list of
+// names. Games with no USA cover there get none.
+// Pictures are read on a few threads at once (downloads on one more), and stay loaded when the
+// console or the cover size changes (up to a memory limit), so going back is instant.
 class Covers {
 public:
     ~Covers();
@@ -27,22 +30,31 @@ public:
     // if their shape is different), so they're sharp and all the same size.
     // A new size (cover size changed with Ctrl + / -, or the screen scale) reloads them.
     void setDisplaySize(int width, int height);
-    // A game's cover, or nullptr while it's still loading or if none was found.
+    // A game's cover, or nullptr while it's still loading or if none was found. While a new size
+    // loads, the cover at the old size (stretched).
     SDL_Texture* get(const LibraryGame& game);
+    // Starts loading a cover that will soon be on screen (just above or below it), after the
+    // covers on screen.
+    void prefetch(const LibraryGame& game);
     // Makes textures from finished downloads. Call once per frame, before drawing.
     void update(SDL_Renderer* renderer);
     // Picks up covers added, replaced or deleted in the Box Covers and Manuals folder (call every few seconds).
     void recheck(const std::vector<LibraryGame>& games);
     // Loads a game's cover again (a custom cover was just added).
     void reload(const LibraryGame& game);
-    // Frees every texture and drops waiting requests (switching consoles, closing).
+    // Another console is shown: drops the covers still waiting to load (the loaded ones stay).
+    void switchConsole();
+    // Frees every texture and drops waiting requests (closing).
     void clear();
 
 private:
     struct Shared;
     struct Entry {
         SDL_Texture* tex = nullptr;
-        bool loading = true;
+        bool loading = true;  // asked for, not back yet
+        bool stale = false;   // tex is at an older size: load it again
+        Uint32 lastUsed = 0;  // last drawn (SDL ticks): the oldest go first when memory runs short
+        size_t bytes = 0;
         std::string file;  // the picture shown ("" = none), and its time, to notice changes
         std::filesystem::file_time_type time{};
         Uint32 retryAt = 0;  // couldn't be looked up (offline, server trouble): look again then (SDL ticks)
@@ -50,6 +62,10 @@ private:
     std::shared_ptr<Shared> shared_;
     std::filesystem::path folder_;
     std::unordered_map<std::string, Entry> textures_;  // by game path
+    size_t bytes_ = 0;  // of every texture
+    void request(const LibraryGame& game, bool soon);
+    void restart();  // drops waiting requests and the pictures being read
+    void trim();     // frees the covers drawn longest ago while over the memory limit
 };
 
 // The cover picture in `dir` for a game file name (.png, .jpg or .jpeg), or "" if there's none.
